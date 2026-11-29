@@ -17,6 +17,8 @@ import fs from 'fs/promises';
 import path from 'path';
 import config from '../config';
 
+const MAX_FILES_PER_BATCH = 250;
+
 /**
  * Spawns the exiftool process and executes EXIF extraction on a single image
  * 
@@ -403,38 +405,63 @@ async function createMinimalXmp(xmpPath: string, rating: number): Promise<void> 
 async function batchUpdateJpgRatings(jobs: RatingUpdateJob[]): Promise<RatingUpdateResult[]> {
 	const results: RatingUpdateResult[] = [];
 
-  // Group files by rating value for batch processing
+// Group files by rating value for batch processing
 	const jobsByRating = new Map<number, string[]>();
 
 	jobs.forEach((job) => {
 		if(!jobsByRating.has(job.rating)) {
 			jobsByRating.set(job.rating, []);
 		}
-    jobsByRating.get(job.rating)!.push(job.filePath);
+	jobsByRating.get(job.rating)!.push(job.filePath);
 	});
 
-  // Execute one exiftool command per rating value
-	for(const [rating, filePaths] of jobsByRating) {
+// Execute one exiftool command per rating value
+	for (const [rating, filePaths] of jobsByRating) {
 		const ratingPercent = ratingToPercent(rating);
-		const cmdArgs = ['-overwrite_original_in_place', `-Rating=${rating}`, `-RatingPercent=${ratingPercent}`, '-MicrosoftPhoto:Rating=', '-MicrosoftPhoto:RatingPercent=', ...filePaths];
+		const baseArgs = [
+			'-overwrite_original_in_place',
+			`-Rating=${rating}`,
+			`-RatingPercent=${ratingPercent}`,
+			'-MicrosoftPhoto:Rating=',
+			'-MicrosoftPhoto:RatingPercent=',
+		];
 
-		try {
-			await executeExiftool(cmdArgs);
-			filePaths.forEach((filePath) => {
-				results.push({ filePath, success: true });
-			});
-		} catch (error) {
-			filePaths.forEach((filePath) => {
-				results.push({
-					filePath,
-					success: false,
-					error: error instanceof Error ? error.message : String(error),
+		for (const pathChunk of chunkArray(filePaths, MAX_FILES_PER_BATCH)) {
+			try {
+				await executeExiftool([...baseArgs, ...pathChunk]);
+				pathChunk.forEach((filePath) => {
+					results.push({ filePath, success: true });
 				});
-			});
+			} catch (error) {
+				pathChunk.forEach((filePath) => {
+					results.push({
+						filePath,
+						success: false,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+			}
 		}
 	}
 
 	return results;
+}
+
+/**
+ * Chunk an array into smaller arrays of a specified maximum size
+ * 
+ * @param {T[]} items - Array of items to be chunked
+ * @param {number} chunkSize - Maximum size of each chunk
+ * 
+ * @return {T[][]} - Array of chunks, each containing up to `chunkSize` items
+ * 
+ */
+function chunkArray<T>(items: T[], chunkSize: number): T[][] {
+	const chunks: T[][] = [];
+	for (let i = 0; i < items.length; i += chunkSize) {
+		chunks.push(items.slice(i, i + chunkSize));
+	}
+	return chunks;
 }
 
 /**
