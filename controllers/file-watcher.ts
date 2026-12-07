@@ -251,7 +251,7 @@ class FileWatcher {
 
 			console.log(`Thumbnail created: ${thumbName}`);
 		} catch (error) {
-			if( filepath.endsWith('.jxl') ) {
+			if( filepath.toLowerCase().endsWith('.jxl') ) {
 				console.log(`Sharp failed for .jxl file, trying ImageMagick: ${filename}`);
 				try {
 					const execFileAsync = promisify(execFile);

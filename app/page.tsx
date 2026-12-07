@@ -27,6 +27,7 @@ import {
 	formatFileSize,
 	formatColor,
 } from '@/utils/exif-formatters';
+import { getBatchExifData, invalidateBatchExifData } from '@/utils/exif-batch-client-cache';
 import { emptyGroupFilterData, fetchGroupFilterData, sanitizeSelectedGroupIds, type GroupRecord } from '@/utils/group-filters';
 import { readFolderFilterState, saveFolderFilterState } from '@/utils/filter-session-state';
 
@@ -544,15 +545,12 @@ export default function Home() {
 
 			setImageFiles(imageData);
 
-		// Load batch EXIF data from localStorage and merge with database ratings
+		// Load batch EXIF data and merge with database ratings
 			let batchExifData: any[] = [];
 			try {
-				const storedExifData = localStorage.getItem(`batchExifData_${normalizedPath}`);
-				if(storedExifData) {
-					batchExifData = JSON.parse(storedExifData);
-				}
+				batchExifData = await getBatchExifData(normalizedPath, 'default');
 			} catch (exifErr) {
-				console.error('Failed to load batch EXIF data:', exifErr);
+				console.error('Failed to load batch EXIF data from API cache:', exifErr);
 			}
 
 		// Fetch ratings for this folder
@@ -612,6 +610,10 @@ export default function Home() {
 
 // Handle watcher events
 	function handleWatcherEvent(event: { type: 'added' | 'changed' | 'deleted' | 'thumbnail-updated'; fileName: string; hasRating?: boolean }, path: string) {
+		if(event.type === 'added' || event.type === 'changed' || event.type === 'deleted') {
+			invalidateBatchExifData(path, 'default');
+		}
+
 		const normalizedThumbPath = `${path}\\${CONFIG.NPO_FOLDER}\\${CONFIG.THUMBNAILS_FOLDER}`;
 		const currentImageFiles = imageFilesRef.current;
 

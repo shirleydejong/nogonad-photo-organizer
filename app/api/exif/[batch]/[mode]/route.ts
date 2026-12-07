@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import path from 'path';
-import { access, readdir } from 'fs/promises';
-import { enrichExifWithJxlInfo, getExifJson, getBatchExifJson } from '@/controllers/exiftool';
-import config from '@/config';
+import { access } from 'fs/promises';
+import { enrichExifWithJxlInfo, getExifJson } from '@/controllers/exiftool';
+import { getCachedBatchExif } from '@/controllers/exif-batch-cache';
 
 /**
  * Batch parameter type: 'batch' for multiple files, 'single' for one file
@@ -52,6 +52,7 @@ function isModeParam(value: string): value is ModeParam {
  * Query parameters:
  * - folderPath (required) - Base folder path to scan
  * - file/fileName (optional) - Specific filename when batch='single'
+ * - ifToken (optional, batch only) - Client cache token for not-modified checks
  * 
  * Examples:
  * GET /api/exif/batch/default?folderPath=C:\Photos
@@ -80,10 +81,17 @@ export async function GET(
 		const searchParams = request.nextUrl.searchParams;
 		const folderPath = searchParams.get('folderPath') ?? '';
 		const file = searchParams.get('file') ?? searchParams.get('fileName') ?? '';
+		const ifToken = searchParams.get('ifToken') ?? '';
 
 		// Validate required parameters
 		if(!folderPath) {
 			return jsonError('Folder path is required', batch, mode, 400);
+		}
+
+		try {
+			await access(folderPath);
+		} catch {
+			return jsonError('Folder path does not exist', batch, mode, 400);
 		}
 
 		// RAW mode only works with batch processing
@@ -91,132 +99,39 @@ export async function GET(
 			return jsonError('RAW mode only supports batch requests', batch, mode, 400);
 		}
 
-		// Handle RAW file mode: look for /raw subfolder and extract RAW file metadata
-		// Handle RAW file mode: look for /raw subfolder and extract RAW file metadata
+		// Handle RAW file mode: cache-aware extraction for files in /raw subfolder
 		if(mode === 'raw') {
-			try {
-				await access(folderPath);
-			} catch {
-				return jsonError('Folder path does not exist', batch, mode, 400);
-			}
-
-			// Look for 'raw' subfolder (case-insensitive)
-			const entries = await readdir(folderPath, { withFileTypes: true });
-			const rawFolder = entries.find(
-				(entry) => entry.isDirectory() && entry.name.toLowerCase() === 'raw'
-			);
-
-			// No RAW subfolder found
-			if(!rawFolder) {
-				return NextResponse.json({
-					success: true,
-					batch,
-					mode,
-					folderPath,
-					hasRawFolder: false,
-					rawFolderPath: null,
-					fileCount: 0,
-					exifData: [],
-				});
-			}
-
-			const rawFolderPath = path.join(folderPath, rawFolder.name);
-			const rawFiles = await readdir(rawFolderPath, { withFileTypes: true });
-
-		// Filter for RAW file extensions
-			const rawImageFiles = rawFiles.filter((entry) => {
-				if(!entry.isFile()) {return false;}
-				const ext = path.extname(entry.name).toLowerCase();
-				return config.RAW_EXTENSIONS.includes(ext);
-			});
-
-		// Build set of XMP sidecar filenames for quick lookup
-			const xmpFiles = new Set(
-				rawFiles
-					.filter((entry) => path.extname(entry.name).toLowerCase() === '.xmp')
-					.map((entry) => path.parse(entry.name).name.toLowerCase())
-			);
-
-		// No RAW files in the subfolder
-			if(rawImageFiles.length === 0) {
-				return NextResponse.json({
-					success: true,
-					batch,
-					mode,
-					folderPath,
-					hasRawFolder: true,
-					rawFolderPath,
-					fileCount: 0,
-					exifData: [],
-				});
-			}
-
-			// Extract EXIF metadata from all RAW files
-			console.log(`Found ${rawImageFiles.length} RAW files in:`, rawFolderPath);
-			const exifData = await getBatchExifJson(rawFolderPath);
-
-			// Filter results to only RAW file types and add hasXmp indicator
-			const filteredExifData = exifData
-				.filter((data) => {
-					if(!data.FileName) {return false;}
-					const ext = path.extname(data.FileName).toLowerCase();
-					return config.RAW_EXTENSIONS.includes(ext) || ext === '.xmp';
-				})
-				.map((data) => {
-					const baseName = path.parse(data.FileName).name.toLowerCase();
-					return {
-						...data,
-						hasXmp: xmpFiles.has(baseName),
-					};
-				})
-				.filter((data, index, self) =>
-					index === self.findIndex((item) =>
-						path.parse(item.FileName).name.toLowerCase() === path.parse(data.FileName).name.toLowerCase()
-					)
-				);
+			const cached = await getCachedBatchExif(folderPath, 'raw', ifToken || undefined);
 
 			return NextResponse.json({
 				success: true,
 				batch,
 				mode,
 				folderPath,
-				hasRawFolder: true,
-				rawFolderPath,
-				fileCount: rawImageFiles.length,
-				exifData: filteredExifData,
+				hasRawFolder: cached.hasRawFolder,
+				rawFolderPath: cached.rawFolderPath,
+				fileCount: cached.fileCount,
+				exifData: cached.exifData,
+				cacheToken: cached.cacheToken,
+				notModified: cached.notModified,
 			});
 		}
 
 		// Handle batch mode: extract EXIF data from all image files in the folder
 		if(batch === 'batch') {
-			console.log('Extracting batch EXIF data from:', folderPath);
-			const exifData = await getBatchExifJson(folderPath);
-
-			// Check if RAW subfolder exists (useful for UI to know if RAW files are available)
-			let hasRawFolder = false;
-			let rawFolderPath: string | null = null;
-			try {
-				const entries = await readdir(folderPath, { withFileTypes: true });
-				const rawFolder = entries.find(
-					(entry) => entry.isDirectory() && entry.name.toLowerCase() === 'raw'
-				);
-				if(rawFolder) {
-					hasRawFolder = true;
-					rawFolderPath = path.join(folderPath, rawFolder.name);
-				}
-			} catch {
-				// If we can't read the folder, just continue without RAW info
-			}
+			const cached = await getCachedBatchExif(folderPath, 'default', ifToken || undefined);
 
 			return NextResponse.json({
 				success: true,
 				batch,
 				mode,
 				folderPath,
-				hasRawFolder,
-				rawFolderPath,
-				fileCount: exifData.length,
-				exifData,
+				hasRawFolder: cached.hasRawFolder,
+				rawFolderPath: cached.rawFolderPath,
+				fileCount: cached.fileCount,
+				exifData: cached.exifData,
+				cacheToken: cached.cacheToken,
+				notModified: cached.notModified,
 			});
 		}
 

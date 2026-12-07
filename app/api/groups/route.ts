@@ -10,6 +10,25 @@ import {
 	updateGroup,
 } from '@/controllers/database';
 
+function isBetterSqliteBindingError(error: unknown): boolean {
+	if(!(error instanceof Error)) {
+		return false;
+	}
+
+	return error.message.includes('Could not locate the bindings file')
+		&& error.message.includes('better_sqlite3.node');
+}
+
+function createDatabaseUnavailableResponse() {
+	return NextResponse.json(
+		{
+			error: 'Database engine is unavailable. Please reinstall dependencies (including better-sqlite3) and restart the app.',
+			code: 'DATABASE_ENGINE_UNAVAILABLE',
+		},
+		{ status: 503 }
+	);
+}
+
 /**
  * Validates that a folder path is provided and exists on disk.
  *
@@ -58,6 +77,11 @@ export async function GET(request: NextRequest) {
 		const groups = getAllGroups(validatedFolderPath);
 		return NextResponse.json({ success: true, groups });
 	} catch (error) {
+		if(isBetterSqliteBindingError(error)) {
+			console.warn('Groups GET unavailable: better-sqlite3 native binding missing.');
+			return createDatabaseUnavailableResponse();
+		}
+
 		console.error('Groups GET API error:', error);
 		return NextResponse.json(
 			{ error: error instanceof Error ? error.message : 'Unknown error' },
@@ -92,6 +116,11 @@ export async function POST(request: NextRequest) {
 
 		return NextResponse.json({ success: true, group }, { status: 201 });
 	} catch (error) {
+		if(isBetterSqliteBindingError(error)) {
+			console.warn('Groups POST unavailable: better-sqlite3 native binding missing.');
+			return createDatabaseUnavailableResponse();
+		}
+
 		console.error('Groups POST API error:', error);
 		if(error instanceof Error && error.message.includes('UNIQUE constraint failed')) {
 			return NextResponse.json({ error: 'Group id already exists' }, { status: 409 });
@@ -134,6 +163,11 @@ export async function PUT(request: NextRequest) {
 
 		return NextResponse.json({ success: true, group });
 	} catch (error) {
+		if(isBetterSqliteBindingError(error)) {
+			console.warn('Groups PUT unavailable: better-sqlite3 native binding missing.');
+			return createDatabaseUnavailableResponse();
+		}
+
 		console.error('Groups PUT API error:', error);
 		return NextResponse.json(
 			{ error: error instanceof Error ? error.message : 'Unknown error' },
@@ -169,6 +203,11 @@ export async function DELETE(request: NextRequest) {
 
 		return NextResponse.json({ success: true, id: normalizedId });
 	} catch (error) {
+		if(isBetterSqliteBindingError(error)) {
+			console.warn('Groups DELETE unavailable: better-sqlite3 native binding missing.');
+			return createDatabaseUnavailableResponse();
+		}
+
 		console.error('Groups DELETE API error:', error);
 		return NextResponse.json(
 			{ error: error instanceof Error ? error.message : 'Unknown error' },

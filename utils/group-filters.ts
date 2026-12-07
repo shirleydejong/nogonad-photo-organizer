@@ -14,6 +14,19 @@ export type GroupFilterData = {
   imageGroupIdsByImageId: Map<string, Set<string>>;
 };
 
+async function getResponseErrorDetails(response: Response): Promise<string> {
+	try {
+		const payload = await response.json();
+		if(payload && typeof payload.error === 'string' && payload.error.trim()) {
+			return payload.error;
+		}
+	} catch {
+		// Ignore parse failures, fallback to status text.
+	}
+
+	return response.statusText || 'Unknown error';
+}
+
 export function emptyGroupFilterData(): GroupFilterData {
 	return {
 		groups: [],
@@ -32,18 +45,39 @@ export async function fetchGroupFilterData(folderPath: string): Promise<GroupFil
 		return emptyGroupFilterData();
 	}
 
-	const encodedFolderPath = encodeURIComponent(folderPath);
-	const [groupsResponse, relationsResponse] = await Promise.all([
-		fetch(`/api/groups?folderPath=${encodedFolderPath}`),
-		fetch(`/api/image-groups?folderPath=${encodedFolderPath}`),
-	]);
+	let groupsResponse: Response;
+	let relationsResponse: Response;
 
-	if(!groupsResponse.ok || !relationsResponse.ok) {
-		throw new Error('Failed to load groups for filtering');
+	try {
+		const encodedFolderPath = encodeURIComponent(folderPath);
+		[groupsResponse, relationsResponse] = await Promise.all([
+			fetch(`/api/groups?folderPath=${encodedFolderPath}`),
+			fetch(`/api/image-groups?folderPath=${encodedFolderPath}`),
+		]);
+	} catch (error) {
+		console.warn('Failed to request group filter data:', error);
+		return emptyGroupFilterData();
 	}
 
-	const groupsData = await groupsResponse.json();
-	const relationsData = await relationsResponse.json();
+	if(!groupsResponse.ok || !relationsResponse.ok) {
+		const [groupsError, relationsError] = await Promise.all([
+			!groupsResponse.ok ? getResponseErrorDetails(groupsResponse) : Promise.resolve(''),
+			!relationsResponse.ok ? getResponseErrorDetails(relationsResponse) : Promise.resolve(''),
+		]);
+
+		console.warn('Failed to load groups for filtering', {
+			groupsStatus: groupsResponse.status,
+			groupsError,
+			relationsStatus: relationsResponse.status,
+			relationsError,
+		});
+		return emptyGroupFilterData();
+	}
+
+	const [groupsData, relationsData] = await Promise.all([
+		groupsResponse.json(),
+		relationsResponse.json(),
+	]);
 
 	const groups: GroupRecord[] = Array.isArray(groupsData?.groups)
 		? groupsData.groups.filter((group: GroupRecord) => group && typeof group.id === 'string' && typeof group.name === 'string')

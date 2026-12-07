@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Header } from '@/components/header';
 import { ConflictModal } from '@/components/conflict-modal';
@@ -12,6 +12,7 @@ import { ImagePreviewContextLayer, useImagePreviewContext } from '@/components/i
 import CONFIG from '@/config';
 import { Icon } from '@/components/icon';
 import { aggregateRatings } from '@/utils/ratings-aggregator';
+import { getBatchExifData } from '@/utils/exif-batch-client-cache';
 import { emptyGroupFilterData, fetchGroupFilterData, sanitizeSelectedGroupIds, type GroupRecord } from '@/utils/group-filters';
 import { readFolderFilterState, saveFolderFilterState } from '@/utils/filter-session-state';
 
@@ -27,6 +28,28 @@ interface Rating {
 	overRuleFileRating: boolean;
 	createdAt: string;
 }
+
+type ListMode = 'conflicts' | 'convert';
+type ConversionStatus = 'idle' | 'converting' | 'converted' | 'skipped' | 'error';
+type OverwriteDecision = 'overwrite-one' | 'overwrite-all' | 'skip-one' | 'abort-all';
+type ConvertTargetType = 'jpg-gainmap' | 'jxl';
+/* eslint-disable-next-line no-unused-vars */
+type OverwriteDecisionResolver = (...args: [OverwriteDecision]) => void;
+
+interface ConvertFileState {
+	targetExists: boolean;
+	targetFileName: string;
+	status: ConversionStatus;
+	message?: string;
+}
+
+interface ConversionProgress {
+	current: number;
+	total: number;
+	percentage: number;
+}
+
+const DEFAULT_CONVERT_TARGET: ConvertTargetType = 'jpg-gainmap';
 
 export default function ListPage() {
 	const router = useRouter();
@@ -55,6 +78,34 @@ export default function ListPage() {
 	const [hasHydratedFilterState, setHasHydratedFilterState] = useState<boolean>(false);
 	const [showExportModal, setShowExportModal] = useState<boolean>(false);
 	const [showImportModal, setShowImportModal] = useState<boolean>(false);
+	const [listMode, setListMode] = useState<ListMode>('conflicts');
+	const [isConvertLoading, setIsConvertLoading] = useState<boolean>(false);
+	const [isConverting, setIsConverting] = useState<boolean>(false);
+	const [selectedConversionFiles, setSelectedConversionFiles] = useState<Set<string>>(new Set());
+	const [convertFileState, setConvertFileState] = useState<Map<string, ConvertFileState>>(new Map());
+	const [convertTargetType, setConvertTargetType] = useState<ConvertTargetType>(DEFAULT_CONVERT_TARGET);
+	const [pendingConvertTargetType, setPendingConvertTargetType] = useState<ConvertTargetType>(DEFAULT_CONVERT_TARGET);
+	const [convertResizeEnabled, setConvertResizeEnabled] = useState<boolean>(false);
+	const [pendingConvertResizeEnabled, setPendingConvertResizeEnabled] = useState<boolean>(false);
+	const [convertMaxEdgeInput, setConvertMaxEdgeInput] = useState<string>('');
+	const [pendingConvertMaxEdgeInput, setPendingConvertMaxEdgeInput] = useState<string>('');
+	const [jpgQualityInput, setJpgQualityInput] = useState<string>('90');
+	const [pendingJpgQualityInput, setPendingJpgQualityInput] = useState<string>('90');
+	const [jxlDistanceInput, setJxlDistanceInput] = useState<string>('0.5');
+	const [pendingJxlDistanceInput, setPendingJxlDistanceInput] = useState<string>('0.5');
+	const [isConvertSetupModalOpen, setIsConvertSetupModalOpen] = useState<boolean>(false);
+	const [conversionProgress, setConversionProgress] = useState<ConversionProgress | null>(null);
+	const isConversionStopRequestedRef = useRef<boolean>(false);
+	const conversionAbortControllerRef = useRef<AbortController | null>(null);
+	const currentConversionFileNameRef = useRef<string | null>(null);
+	const [jxrconvertStatus, setJxrconvertStatus] = useState<{ checked: boolean; available: boolean; message: string | null }>({
+		checked: false,
+		available: false,
+		message: null,
+	});
+	const [convertRunMessage, setConvertRunMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+	const [overwriteTargetFileName, setOverwriteTargetFileName] = useState<string | null>(null);
+	const overwriteDecisionResolverRef = useRef<OverwriteDecisionResolver | null>(null);
 
 // Status modal state
 	const [statusModal, setStatusModal] = useState<{
@@ -145,6 +196,10 @@ export default function ListPage() {
 		setLoadProgress(0);
 		setError(null);
 		setHasHydratedFilterState(false);
+		setConvertRunMessage(null);
+		setSelectedConversionFiles(new Set());
+		setConvertFileState(new Map());
+		setJxrconvertStatus({ checked: false, available: false, message: null });
 
 		try {
 			const normalizedPath = path.replace(/\//g, '\\');
@@ -203,14 +258,11 @@ export default function ListPage() {
 
 			setImageFiles(imageData);
 
-		// Load batch EXIF data from localStorage
+		// Load batch EXIF data (cache-aware API)
 			setLoadProgress(40);
 			let batchExifData: any[] = [];
 			try {
-				const storedExifData = localStorage.getItem(`batchExifData_${normalizedPath}`);
-				if(storedExifData) {
-					batchExifData = JSON.parse(storedExifData);
-				}
+				batchExifData = await getBatchExifData(normalizedPath, 'default');
 			} catch (exifErr) {
 				console.error('Failed to load batch EXIF data:', exifErr);
 			}
@@ -246,43 +298,38 @@ export default function ListPage() {
 
 		// Fetch RAW files from raw subfolder
 			setLoadProgress(75);
+			setRawFiles(new Map());
+			setHasXmpMap(new Map());
+			setRawExifData(new Map());
 			try {
-				const rawResponse = await fetch(
-					`/api/exif/batch/raw?folderPath=${encodeURIComponent(normalizedPath)}`
-				);
+				const rawExifBatch = await getBatchExifData(normalizedPath, 'raw');
+				const rawFilesMap = new Map<string, string>();
+				const xmpMap = new Map<string, boolean>();
+				const rawExifDataMap = new Map<string, number | null>();
 
-				if(rawResponse.ok) {
-					const rawData = await rawResponse.json();
-					
-					console.log('😗 Raw data fetched:', rawData.exifData);
-					
-					if(rawData.success && rawData.hasRawFolder && rawData.exifData) {
-						const rawFilesMap = new Map<string, string>();
-						const xmpMap = new Map<string, boolean>();
-						const rawExifDataMap = new Map<string, number | null>();
-						for(const rawFile of rawData.exifData) {
-							if(rawFile.FileName) {
-								const fileId = getFileId(rawFile.FileName);
-								rawFilesMap.set(fileId, rawFile.FileName);
-								if(rawFile.hasXmp !== undefined) {
-									xmpMap.set(fileId, rawFile.hasXmp);
-								}
-								if(rawFile.Rating != null) {
-									rawExifDataMap.set(fileId, rawFile.Rating);
-								}
-							}
+				for(const rawFile of rawExifBatch) {
+					if(rawFile.FileName) {
+						const fileId = getFileId(rawFile.FileName);
+						rawFilesMap.set(fileId, rawFile.FileName);
+						if(rawFile.hasXmp !== undefined) {
+							xmpMap.set(fileId, rawFile.hasXmp);
 						}
-						setRawFiles(rawFilesMap);
-						setHasXmpMap(xmpMap);
-						setRawExifData(rawExifDataMap);
+						if(rawFile.Rating != null) {
+							rawExifDataMap.set(fileId, rawFile.Rating);
+						}
 					}
 				}
+
+				setRawFiles(rawFilesMap);
+				setHasXmpMap(xmpMap);
+				setRawExifData(rawExifDataMap);
 			} catch (rawErr) {
 				console.error('Failed to fetch RAW files:', rawErr);
 			}
 
 			setLoadProgress(85);
 			await loadGroupFilters(normalizedPath);
+			await loadConvertData(normalizedPath, convertTargetType, convertResizeEnabled ? convertMaxEdgeInput : '');
 			setHasHydratedFilterState(true);
 
 			setLoadProgress(95);
@@ -326,6 +373,125 @@ export default function ListPage() {
 		}
 		return Array.from(unique).sort((a, b) => a.localeCompare(b));
 	}
+
+	function isJxlFile(fileName: string): boolean {
+		return fileName.toLowerCase().endsWith('.jxl');
+	}
+
+	function parseMaxEdgeInput(value: string): number | null {
+		const trimmed = value.trim();
+		if(!trimmed) {
+			return null;
+		}
+
+		const parsed = Number(trimmed);
+		if(!Number.isFinite(parsed)) {
+			return null;
+		}
+
+		const normalized = Math.trunc(parsed);
+		return normalized > 0 ? normalized : null;
+	}
+
+	function parseJpgQualityInput(value: string): number | null {
+		const parsed = Number(value);
+		if(!Number.isFinite(parsed)) {
+			return null;
+		}
+		return parsed >= 1 && parsed <= 100 ? Math.round(parsed) : null;
+	}
+
+	function parseJxlDistanceInput(value: string): number | null {
+		const parsed = Number(value);
+		if(!Number.isFinite(parsed)) {
+			return null;
+		}
+		return parsed >= 0 && parsed <= 3 ? parsed : null;
+	}
+
+	const loadConvertData = useCallback(async(
+		currentFolderPath: string,
+		targetType: ConvertTargetType,
+		maxEdgeInput: string,
+		sourceFileNames?: string[]
+	) => {
+		if(!currentFolderPath) {
+			return;
+		}
+
+		const parsedMaxEdge = parseMaxEdgeInput(maxEdgeInput);
+
+		setIsConvertLoading(true);
+		try {
+			const response = await fetch('/api/jxl-convert', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					action: 'scan',
+					folderPath: currentFolderPath,
+					targetType,
+					maxEdge: parsedMaxEdge,
+					sourceFileNames,
+				}),
+			});
+
+			const data = await response.json();
+			if(!response.ok || !data.success) {
+				setJxrconvertStatus({
+					checked: true,
+					available: false,
+					message: data.error || 'Failed to load conversion data.',
+				});
+				setConvertFileState(new Map());
+				setSelectedConversionFiles(new Set());
+				return;
+			}
+
+			setJxrconvertStatus({
+				checked: true,
+				available: Boolean(data.jxrconvertAvailable),
+				message: data.jxrconvertAvailable ? null : (data.jxrconvertMessage || 'jxrconvert is not available in PATH.'),
+			});
+
+			const scannedFiles = Array.isArray(data.files)
+				? data.files as Array<{ fileName: string; targetFileName: string; targetExists: boolean; jpgExists?: boolean }>
+				: [];
+			setConvertFileState((prev) => {
+				const next = new Map<string, ConvertFileState>();
+				for(const item of scannedFiles) {
+					const previousState = prev.get(item.fileName);
+					next.set(item.fileName, {
+						targetExists: item.targetExists ?? Boolean(item.jpgExists),
+						targetFileName: item.targetFileName ?? '',
+						status: previousState?.status ?? 'idle',
+						message: previousState?.message,
+					});
+				}
+				return next;
+			});
+			setSelectedConversionFiles((prev) => {
+				const next = new Set<string>();
+				const allowed = new Set(scannedFiles.map((item) => item.fileName));
+				for(const fileName of prev) {
+					if(allowed.has(fileName)) {
+						next.add(fileName);
+					}
+				}
+				return next;
+			});
+		} catch (err) {
+			console.error('Failed to load conversion data:', err);
+			setJxrconvertStatus({
+				checked: true,
+				available: false,
+				message: err instanceof Error ? err.message : 'Failed to load conversion data.',
+			});
+			setConvertFileState(new Map());
+			setSelectedConversionFiles(new Set());
+		} finally {
+			setIsConvertLoading(false);
+		}
+	}, []);
 
 	function shouldShowImage(fileName: string): boolean {
 		const fileId = getFileId(fileName);
@@ -690,6 +856,418 @@ export default function ListPage() {
 			.filter(({ image }) => shouldShowImage(image.fileName)),
 		[imageFiles, ratings, showUnrated, selectedRatings, selectedGroupIds, imageGroupIdsByImageId, availableFileTypes, selectedFileTypes, showConflictsOnly, exifData, rawExifData]
 	);
+
+	const parsedConvertMaxEdge = useMemo(() => parseMaxEdgeInput(convertMaxEdgeInput), [convertMaxEdgeInput]);
+	const visibleConvertEntries = useMemo(
+		() => visibleImageEntries.filter(({ image }) => {
+			if(convertResizeEnabled) {
+				return true;
+			}
+
+			if(convertTargetType === 'jxl') {
+				return !isJxlFile(image.fileName);
+			}
+
+			const lower = image.fileName.toLowerCase();
+			return !(lower.endsWith('.jpg') || lower.endsWith('.jpeg'));
+		}),
+		[convertResizeEnabled, convertTargetType, visibleImageEntries]
+	);
+	const shouldShowSourceFilterWarning = selectedFileTypes.size === 0;
+	const isMaxEdgeInvalid = convertMaxEdgeInput.trim().length > 0 && parsedConvertMaxEdge == null;
+	const isMissingRequiredMaxEdge = convertResizeEnabled && parsedConvertMaxEdge == null;
+	const canRunConvert = jxrconvertStatus.available
+		&& !shouldShowSourceFilterWarning
+		&& !isMaxEdgeInvalid
+		&& !isMissingRequiredMaxEdge
+		&& !isConvertLoading
+		&& !isConverting;
+	const areAllVisibleJxlSelected = visibleConvertEntries.length > 0
+		&& visibleConvertEntries.every(({ image }) => selectedConversionFiles.has(image.fileName));
+
+	const convertStatusBadge = useCallback((status: ConversionStatus) => {
+		if(status === 'converted') {
+			return <span className="px-2 py-1 text-xs rounded border border-green-700 bg-green-950/40 text-green-300">Converted</span>;
+		}
+		if(status === 'converting') {
+			return <span className="px-2 py-1 text-xs rounded border border-blue-700 bg-blue-950/40 text-blue-300">Converting…</span>;
+		}
+		if(status === 'skipped') {
+			return <span className="px-2 py-1 text-xs rounded border border-zinc-600 bg-zinc-800/60 text-zinc-300">Skipped</span>;
+		}
+		if(status === 'error') {
+			return <span className="px-2 py-1 text-xs rounded border border-red-700 bg-red-950/40 text-red-300">Error</span>;
+		}
+		return <span className="px-2 py-1 text-xs rounded border border-zinc-700 bg-zinc-900/60 text-zinc-400">Pending</span>;
+	}, []);
+
+	const toggleSelectAllVisibleConvert = useCallback(() => {
+		setSelectedConversionFiles((prev) => {
+			const next = new Set(prev);
+			if(areAllVisibleJxlSelected) {
+				for(const { image } of visibleConvertEntries) {
+					next.delete(image.fileName);
+				}
+				return next;
+			}
+
+			for(const { image } of visibleConvertEntries) {
+				next.add(image.fileName);
+			}
+			return next;
+		});
+	}, [areAllVisibleJxlSelected, visibleConvertEntries]);
+
+	const askOverwriteDecision = useCallback((fileName: string): Promise<OverwriteDecision> => {
+		return new Promise((resolve) => {
+			overwriteDecisionResolverRef.current = resolve;
+			setOverwriteTargetFileName(fileName);
+		});
+	}, []);
+
+	const resolveOverwriteDecision = useCallback((decision: OverwriteDecision) => {
+		const resolver = overwriteDecisionResolverRef.current;
+		overwriteDecisionResolverRef.current = null;
+		setOverwriteTargetFileName(null);
+		if(resolver) {
+			resolver(decision);
+		}
+	}, []);
+
+	useEffect(() => {
+		return () => {
+			const resolver = overwriteDecisionResolverRef.current;
+			if(resolver) {
+				resolver('abort-all');
+				overwriteDecisionResolverRef.current = null;
+			}
+			conversionAbortControllerRef.current?.abort();
+		};
+	}, []);
+
+	const handleStopConversion = useCallback(() => {
+		isConversionStopRequestedRef.current = true;
+		conversionAbortControllerRef.current?.abort();
+
+		const resolver = overwriteDecisionResolverRef.current;
+		if(resolver) {
+			resolver('abort-all');
+			overwriteDecisionResolverRef.current = null;
+			setOverwriteTargetFileName(null);
+		}
+
+		const fileName = currentConversionFileNameRef.current;
+		void fetch('/api/jxl-convert', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				action: 'stop',
+				folderPath,
+				fileName,
+			}),
+		}).catch((err) => {
+			console.error('Failed to stop conversion:', err);
+		});
+	}, [folderPath]);
+
+	const handleConvertSelected = useCallback(async() => {
+		if(!folderPath) {
+			setConvertRunMessage({ type: 'error', text: 'No folder selected.' });
+			return;
+		}
+
+		if(!jxrconvertStatus.available) {
+			setConvertRunMessage({
+				type: 'error',
+				text: jxrconvertStatus.message ?? 'jxrconvert is not available in PATH.',
+			});
+			return;
+		}
+
+		if(shouldShowSourceFilterWarning) {
+			setConvertRunMessage({
+				type: 'error',
+				text: 'Select at least one source file type in the file type filter before converting.',
+			});
+			return;
+		}
+
+		if(isMaxEdgeInvalid) {
+			setConvertRunMessage({
+				type: 'error',
+				text: 'Max edge must be a positive number.',
+			});
+			return;
+		}
+
+		if(isMissingRequiredMaxEdge) {
+			setConvertRunMessage({
+				type: 'error',
+				text: 'This operation requires a max edge value.',
+			});
+			return;
+		}
+
+		const parsedMaxEdge = parseMaxEdgeInput(convertMaxEdgeInput);
+
+		const selectedFiles = visibleConvertEntries
+			.map(({ image }) => image.fileName)
+			.filter((fileName) => selectedConversionFiles.has(fileName));
+
+		if(selectedFiles.length === 0) {
+			setConvertRunMessage({ type: 'info', text: 'Select at least one source file to convert.' });
+			return;
+		}
+
+		setIsConverting(true);
+		setConvertRunMessage(null);
+		isConversionStopRequestedRef.current = false;
+		conversionAbortControllerRef.current = new AbortController();
+		currentConversionFileNameRef.current = null;
+		setConversionProgress({
+			current: 0,
+			total: selectedFiles.length,
+			percentage: 0,
+		});
+
+		let overwriteAll = false;
+		let converted = 0;
+		let skipped = 0;
+		let failed = 0;
+		let aborted = false;
+
+		for(const [index, fileName] of selectedFiles.entries()) {
+			if(isConversionStopRequestedRef.current) {
+				aborted = true;
+				break;
+			}
+
+			const currentState = convertFileState.get(fileName);
+			let overwriteCurrent = false;
+			currentConversionFileNameRef.current = fileName;
+			setConversionProgress((prev) => ({
+				current: prev?.current ?? 0,
+				total: selectedFiles.length,
+				percentage: prev?.percentage ?? 0,
+			}));
+
+			if(currentState?.targetExists && !overwriteAll) {
+				const decision = await askOverwriteDecision(currentState.targetFileName || fileName);
+				if(decision === 'abort-all') {
+					aborted = true;
+					break;
+				}
+				if(decision === 'skip-one') {
+					skipped++;
+					setConvertFileState((prev) => {
+						const next = new Map(prev);
+						next.set(fileName, {
+							targetExists: currentState.targetExists,
+							targetFileName: currentState.targetFileName,
+							status: 'skipped',
+							message: 'Skipped because target file already exists.',
+						});
+						return next;
+					});
+					const processed = index + 1;
+					setConversionProgress({
+						current: processed,
+						total: selectedFiles.length,
+						percentage: Math.round((processed / selectedFiles.length) * 100),
+					});
+					continue;
+				}
+				if(decision === 'overwrite-all') {
+					overwriteAll = true;
+				}
+				overwriteCurrent = decision === 'overwrite-one' || decision === 'overwrite-all';
+			} else if(currentState?.targetExists && overwriteAll) {
+				overwriteCurrent = true;
+			}
+
+			setConvertFileState((prev) => {
+				const next = new Map(prev);
+				next.set(fileName, {
+					targetExists: currentState?.targetExists ?? false,
+					targetFileName: currentState?.targetFileName ?? '',
+					status: 'converting',
+				});
+				return next;
+			});
+
+			try {
+				const response = await fetch('/api/jxl-convert', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						action: 'convert',
+						folderPath,
+						fileName,
+						overwrite: overwriteCurrent,
+						targetType: convertTargetType,
+						maxEdge: parsedMaxEdge,
+						jpgQuality: Number(jpgQualityInput),
+						jxlDistance: Number(jxlDistanceInput),
+					}),
+					signal: conversionAbortControllerRef.current?.signal,
+				});
+
+				const data = await response.json();
+				if(!response.ok || !data.success) {
+					const errorMessage = data.error || 'Conversion failed.';
+					failed++;
+					setConvertFileState((prev) => {
+						const next = new Map(prev);
+						next.set(fileName, {
+							targetExists: currentState?.targetExists ?? false,
+							targetFileName: currentState?.targetFileName ?? '',
+							status: 'error',
+							message: errorMessage,
+						});
+						return next;
+					});
+					const processed = index + 1;
+					setConversionProgress({
+						current: processed,
+						total: selectedFiles.length,
+						percentage: Math.round((processed / selectedFiles.length) * 100),
+					});
+					continue;
+				}
+
+				converted++;
+				setConvertFileState((prev) => {
+					const next = new Map(prev);
+					const targetFileName = data.targetFileName ?? currentState?.targetFileName ?? fileName;
+					next.set(fileName, {
+						targetExists: true,
+						targetFileName,
+						status: 'converted',
+						message: `${targetFileName} created successfully.`,
+					});
+					return next;
+				});
+				const processed = index + 1;
+				setConversionProgress({
+					current: processed,
+					total: selectedFiles.length,
+					percentage: Math.round((processed / selectedFiles.length) * 100),
+				});
+			} catch (err) {
+				if(isConversionStopRequestedRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+					aborted = true;
+					break;
+				}
+				console.error(`Failed to convert ${fileName}:`, err);
+				failed++;
+				setConvertFileState((prev) => {
+					const next = new Map(prev);
+					next.set(fileName, {
+						targetExists: currentState?.targetExists ?? false,
+						targetFileName: currentState?.targetFileName ?? '',
+						status: 'error',
+						message: err instanceof Error ? err.message : 'Conversion failed.',
+					});
+					return next;
+				});
+				const processed = index + 1;
+				setConversionProgress({
+					current: processed,
+					total: selectedFiles.length,
+					percentage: Math.round((processed / selectedFiles.length) * 100),
+				});
+			}
+		}
+
+		setIsConverting(false);
+		conversionAbortControllerRef.current = null;
+		currentConversionFileNameRef.current = null;
+		setConversionProgress(null);
+		if(aborted) {
+			setConvertRunMessage({
+				type: 'info',
+				text: `Conversion aborted. Converted: ${converted}, skipped: ${skipped}, failed: ${failed}.`,
+			});
+			return;
+		}
+
+		setConvertRunMessage({
+			type: failed > 0 ? 'error' : 'success',
+			text: `Conversion complete. Converted: ${converted}, skipped: ${skipped}, failed: ${failed}.`,
+		});
+	}, [
+		askOverwriteDecision,
+		convertFileState,
+		convertMaxEdgeInput,
+		convertTargetType,
+		folderPath,
+		isMaxEdgeInvalid,
+		isMissingRequiredMaxEdge,
+		jxrconvertStatus.available,
+		jxrconvertStatus.message,
+		jpgQualityInput,
+		jxlDistanceInput,
+		selectedConversionFiles,
+		shouldShowSourceFilterWarning,
+		visibleConvertEntries,
+	]);
+
+	const openConvertSetupModal = useCallback(() => {
+		setPendingConvertTargetType(convertTargetType);
+		setPendingConvertResizeEnabled(convertResizeEnabled);
+		setPendingConvertMaxEdgeInput(convertMaxEdgeInput);
+		setPendingJpgQualityInput(jpgQualityInput);
+		setPendingJxlDistanceInput(jxlDistanceInput);
+		setIsConvertSetupModalOpen(true);
+	}, [convertMaxEdgeInput, convertResizeEnabled, convertTargetType, jpgQualityInput, jxlDistanceInput]);
+
+	const applyConvertSetup = useCallback(async() => {
+		const parsedPendingMaxEdge = parseMaxEdgeInput(pendingConvertMaxEdgeInput);
+		const hasInvalidPendingMaxEdge = pendingConvertResizeEnabled
+			&& (pendingConvertMaxEdgeInput.trim().length === 0 || parsedPendingMaxEdge == null);
+		const parsedPendingJpgQuality = parseJpgQualityInput(pendingJpgQualityInput);
+		const parsedPendingJxlDistance = parseJxlDistanceInput(pendingJxlDistanceInput);
+
+		if(hasInvalidPendingMaxEdge) {
+			setConvertRunMessage({ type: 'error', text: 'Enter a positive max edge value or disable resize.' });
+			return;
+		}
+		if(pendingConvertTargetType === 'jpg-gainmap' && parsedPendingJpgQuality == null) {
+			setConvertRunMessage({ type: 'error', text: 'JPG quality must be between 1 and 100.' });
+			return;
+		}
+		if(pendingConvertTargetType === 'jxl' && parsedPendingJxlDistance == null) {
+			setConvertRunMessage({ type: 'error', text: 'JXL distance must be between 0 and 3.' });
+			return;
+		}
+
+		setConvertTargetType(pendingConvertTargetType);
+		setConvertResizeEnabled(pendingConvertResizeEnabled);
+		setConvertMaxEdgeInput(pendingConvertResizeEnabled ? pendingConvertMaxEdgeInput.trim() : '');
+		setJpgQualityInput(String(parsedPendingJpgQuality ?? 100));
+		setJxlDistanceInput(String(parsedPendingJxlDistance ?? 0.5));
+		setConvertRunMessage(null);
+		setSelectedConversionFiles(new Set());
+		setIsConvertSetupModalOpen(false);
+
+		if(folderPath) {
+			await loadConvertData(
+				folderPath,
+				pendingConvertTargetType,
+				pendingConvertResizeEnabled ? pendingConvertMaxEdgeInput.trim() : '',
+				visibleImageEntries.map(({ image }) => image.fileName)
+			);
+		}
+	}, [
+		folderPath,
+		loadConvertData,
+		pendingConvertMaxEdgeInput,
+		pendingConvertResizeEnabled,
+		pendingConvertTargetType,
+		pendingJpgQualityInput,
+		pendingJxlDistanceInput,
+		visibleImageEntries,
+	]);
 
 	const handleApplyRatings = useCallback(async() => {
 	// Show modal immediately
@@ -1060,6 +1638,22 @@ export default function ListPage() {
 				<div className="flex items-center gap-4">
 					<div className="text-zinc-400 text-sm">{imageFiles.filter(img => shouldShowImage(img.fileName)).length} / {imageFiles.length} images</div>
 					<button
+						className={`header-button ${listMode === 'convert' ? 'bg-zinc-700' : ''}`}
+						onClick={() => {
+							if(listMode === 'conflicts') {
+								setListMode('convert');
+								openConvertSetupModal();
+							} else {
+								setListMode('conflicts');
+							}
+							setConvertRunMessage(null);
+						}}
+						title={listMode === 'conflicts' ? 'Switch to convert mode' : 'Switch to conflict mode'}
+						disabled={statusModal.isOpen || isConverting}
+					>
+						{listMode === 'conflicts' ? 'Mode: Conflicts' : 'Mode: Convert'}
+					</button>
+					<button
 						className="header-button"
 						onClick={() => {
 							void loadGroupFilters(folderPath);
@@ -1070,30 +1664,66 @@ export default function ListPage() {
 					>
 						<Icon name="filter_list" />
 					</button>
-					<button
-						className="header-button"
-						onClick={() => setShowExportModal(true)}
-						title="Export ratings to JSON"
-						disabled={statusModal.isOpen}
-					>
-						<Icon name="download" />
-					</button>
-					<button
-						className="header-button"
-						onClick={() => setShowImportModal(true)}
-						title="Import ratings from JSON"
-						disabled={statusModal.isOpen}
-					>
-						<Icon name="upload" />
-					</button>
-					<button
-						className={`header-button ${hasAnyConflicts() ? 'opacity-50 cursor-not-allowed' : ''}`}
-						onClick={handleApplyRatings}
-						disabled={hasAnyConflicts() || statusModal.isOpen}
-						title={hasAnyConflicts() ? 'Cannot apply ratings with conflicts' : 'Apply ratings'}
-					>
-            Apply
-					</button>
+					{listMode === 'conflicts' ? (
+						<>
+						<button
+							className="header-button"
+							onClick={() => setShowExportModal(true)}
+							title="Export ratings to JSON"
+							disabled={statusModal.isOpen}
+						>
+							<Icon name="download" />
+						</button>
+						<button
+							className="header-button"
+							onClick={() => setShowImportModal(true)}
+							title="Import ratings from JSON"
+							disabled={statusModal.isOpen}
+						>
+							<Icon name="upload" />
+						</button>
+						<button
+							className={`header-button ${hasAnyConflicts() ? 'opacity-50 cursor-not-allowed' : ''}`}
+							onClick={handleApplyRatings}
+							disabled={hasAnyConflicts() || statusModal.isOpen}
+							title={hasAnyConflicts() ? 'Cannot apply ratings with conflicts' : 'Apply ratings'}
+						>
+						Apply
+						</button>
+						</>
+					) : (
+						<>
+							<button
+								className="header-button"
+								onClick={() => void loadConvertData(
+									folderPath,
+									convertTargetType,
+									convertResizeEnabled ? convertMaxEdgeInput : '',
+									visibleImageEntries.map(({ image }) => image.fileName)
+								)}
+								title="Refresh conversion list"
+								disabled={statusModal.isOpen || isConverting || isConvertLoading}
+							>
+								<Icon name="refresh" />
+							</button>
+							<button
+								className="header-button"
+								onClick={openConvertSetupModal}
+								title="Choose conversion setup"
+								disabled={statusModal.isOpen || isConverting}
+							>
+								<Icon name="tune" />
+							</button>
+							<button
+								className="header-button"
+								onClick={handleConvertSelected}
+								title={canRunConvert ? `Convert selected files to ${convertTargetType === 'jxl' ? 'JXL' : 'JPG gainmap'}` : 'Conversion is currently disabled'}
+								disabled={!canRunConvert}
+							>
+            Convert
+							</button>
+						</>
+					)}
 				</div>
 			</Header>
 
@@ -1103,74 +1733,250 @@ export default function ListPage() {
 				) : imageFiles.length === 0 ? (
 					<div className="text-zinc-400 text-center py-8">No images found</div>
 				) : (
-					<div className="overflow-x-auto w-8/12 mx-auto rounded border border-zinc-700">
-						<table className="w-full border-collapse">
-							<thead>
-								<tr className="border-b border-zinc-700">
-									<th className="text-left py-3 px-4 text-zinc-300 font-semibold w-24">Thumbnail</th>
-									<th className="text-left py-3 px-4 text-zinc-300 font-semibold w-48">Filename</th>
-									<th className="text-left py-3 px-4 text-zinc-300 font-semibold">RAW</th>
-									<th className="text-center py-3 px-4 text-zinc-300 font-semibold w-40">DB Rating</th>
-									<th className="text-center py-3 px-4 text-zinc-300 font-semibold w-56">JPG Conflict</th>
-									<th className="text-center py-3 px-4 text-zinc-300 font-semibold w-56">RAW Conflict</th>
-								</tr>
-							</thead>
-							<tbody>
-								{visibleImageEntries.map(({ image, index }) => (
-									<tr
-										key={index}
-										className={`border-b border-zinc-800 hover:bg-zinc-900 transition ${hasAllRatingsMatch(image.fileName)
-											? 'bg-green-950 bg-opacity-20'
-											: hasRatingConflict(image.fileName) || hasJpgRawMismatch(image.fileName)
-												? 'bg-red-950 bg-opacity-20 conflict'
-												: 'no-conflict'
-										}`}
-									>
-										<td className="py-3 px-4">
-											<div
-												className="w-20 h-20 bg-zinc-800 rounded overflow-hidden flex-shrink-0"
-												onContextMenu={(event) => imagePreview.openContextMenu(index, event)}
-											>
-												<img
-													src={image.thumbnailPath}
-													alt={image.fileName}
-													width={CONFIG.THUMBNAIL_WIDTH}
-													height={CONFIG.THUMBNAIL_WIDTH}
-													className="w-full h-full object-cover"
-												/>
-											</div>
-										</td>
-										<td className="py-3 px-4 text-zinc-300 text-sm break-all">
-											{image.fileName}
-										</td>
-										<td className="py-3 px-4 text-zinc-400 text-sm">
-											{rawFiles.get(getFileId(image.fileName)) ? (
-												<div className="flex items-center gap-2">
-													<span>{rawFiles.get(getFileId(image.fileName))}</span>
-													{hasXmpMap.get(getFileId(image.fileName)) && (
-														<Icon name="settings_photo_camera" size={16} />
-													)}
-												</div>
-											) : (
-												'-'
-											)}
-										</td>
-										<td className="py-3 px-4 text-center">
-											{renderRatingStars(image.fileName)}
-										</td>
-										<td className="py-3 px-4">
-											{renderConflictIndicator(image.fileName)}
-										</td>
-										<td className="py-3 px-4">
-											{renderRawConflictIndicator(image.fileName)}
-										</td>
+					listMode === 'conflicts' ? (
+						<div className="overflow-x-auto w-8/12 mx-auto rounded border border-zinc-700">
+							<table className="w-full border-collapse">
+								<thead>
+									<tr className="border-b border-zinc-700">
+										<th className="text-left py-3 px-4 text-zinc-300 font-semibold w-24">Thumbnail</th>
+										<th className="text-left py-3 px-4 text-zinc-300 font-semibold w-48">Filename</th>
+										<th className="text-left py-3 px-4 text-zinc-300 font-semibold">RAW</th>
+										<th className="text-center py-3 px-4 text-zinc-300 font-semibold w-40">DB Rating</th>
+										<th className="text-center py-3 px-4 text-zinc-300 font-semibold w-56">JPG Conflict</th>
+										<th className="text-center py-3 px-4 text-zinc-300 font-semibold w-56">RAW Conflict</th>
 									</tr>
-								))}
-							</tbody>
-						</table>
-					</div>
+								</thead>
+								<tbody>
+									{visibleImageEntries.map(({ image, index }) => (
+										<tr
+											key={index}
+											className={`border-b border-zinc-800 hover:bg-zinc-900 transition ${hasAllRatingsMatch(image.fileName)
+												? 'bg-green-950 bg-opacity-20'
+												: hasRatingConflict(image.fileName) || hasJpgRawMismatch(image.fileName)
+													? 'bg-red-950 bg-opacity-20 conflict'
+													: 'no-conflict'
+											}`}
+										>
+											<td className="py-3 px-4">
+												<div
+													className="w-20 h-20 bg-zinc-800 rounded overflow-hidden flex-shrink-0"
+													onContextMenu={(event) => imagePreview.openContextMenu(index, event)}
+												>
+													<img
+														src={image.thumbnailPath}
+														alt={image.fileName}
+														width={CONFIG.THUMBNAIL_WIDTH}
+														height={CONFIG.THUMBNAIL_WIDTH}
+														className="w-full h-full object-cover"
+													/>
+												</div>
+											</td>
+											<td className="py-3 px-4 text-zinc-300 text-sm break-all">
+												{image.fileName}
+											</td>
+											<td className="py-3 px-4 text-zinc-400 text-sm">
+												{rawFiles.get(getFileId(image.fileName)) ? (
+													<div className="flex items-center gap-2">
+														<span>{rawFiles.get(getFileId(image.fileName))}</span>
+														{hasXmpMap.get(getFileId(image.fileName)) && (
+															<Icon name="settings_photo_camera" size={16} />
+														)}
+													</div>
+												) : (
+													'-'
+												)}
+											</td>
+											<td className="py-3 px-4 text-center">
+												{renderRatingStars(image.fileName)}
+											</td>
+											<td className="py-3 px-4">
+												{renderConflictIndicator(image.fileName)}
+											</td>
+											<td className="py-3 px-4">
+												{renderRawConflictIndicator(image.fileName)}
+											</td>
+										</tr>
+									))}
+								</tbody>
+							</table>
+						</div>
+					) : (
+						<div className="w-8/12 mx-auto space-y-4">
+							{shouldShowSourceFilterWarning && (
+								<div className="rounded border border-yellow-700 bg-yellow-950/30 px-4 py-3 text-yellow-200 text-sm">
+									Select at least one source file type in the file type filter to use conversion mode.
+								</div>
+							)}
+							{isMissingRequiredMaxEdge && (
+								<div className="rounded border border-yellow-700 bg-yellow-950/30 px-4 py-3 text-yellow-200 text-sm">
+									Enter a positive max edge value or disable resize.
+								</div>
+							)}
+							{isMaxEdgeInvalid && (
+								<div className="rounded border border-yellow-700 bg-yellow-950/30 px-4 py-3 text-yellow-200 text-sm">
+									Max edge must be a positive number.
+								</div>
+							)}
+							{jxrconvertStatus.checked && !jxrconvertStatus.available && (
+								<div className="rounded border border-red-700 bg-red-950/30 px-4 py-3 text-red-200 text-sm">
+									{jxrconvertStatus.message ?? 'jxrconvert is not available in PATH. Conversion is disabled.'}
+								</div>
+							)}
+							{convertRunMessage && (
+								<div className={`rounded px-4 py-3 text-sm border ${
+									convertRunMessage.type === 'success'
+										? 'border-green-700 bg-green-950/30 text-green-200'
+										: convertRunMessage.type === 'error'
+											? 'border-red-700 bg-red-950/30 text-red-200'
+											: 'border-zinc-700 bg-zinc-900 text-zinc-200'
+								}`}>
+									{convertRunMessage.text}
+								</div>
+							)}
+							<div className="flex items-center justify-between gap-4">
+								<div className="text-zinc-200 text-sm">
+									<span className="font-semibold">Target: {convertTargetType === 'jxl' ? 'JXL' : 'JPG gainmap'}</span>
+									<span className="text-zinc-400"> · Source: file type filter</span>
+									{convertTargetType === 'jpg-gainmap'
+										? <span className="text-zinc-400"> · Quality: {jpgQualityInput}</span>
+										: <span className="text-zinc-400"> · Distance: {jxlDistanceInput}</span>}
+									{parsedConvertMaxEdge ? <span className="text-zinc-400"> · Max edge: {parsedConvertMaxEdge}px</span> : null}
+								</div>
+								<div className="text-zinc-400 text-sm">
+									{visibleConvertEntries.length} source files visible
+								</div>
+							</div>
+							<div className="overflow-x-auto rounded border border-zinc-700">
+								<table className="w-full border-collapse">
+									<thead>
+										<tr className="border-b border-zinc-700">
+											<th className="text-left py-3 px-4 text-zinc-300 font-semibold">
+												<input
+													type="checkbox"
+													checked={areAllVisibleJxlSelected}
+													onChange={toggleSelectAllVisibleConvert}
+													disabled={!canRunConvert || visibleConvertEntries.length === 0}
+													className="w-4 h-4 rounded cursor-pointer"
+												/>
+											</th>
+											<th className="text-left py-3 px-4 text-zinc-300 font-semibold w-24">Thumbnail</th>
+											<th className="text-left py-3 px-4 text-zinc-300 font-semibold">Filename</th>
+											<th className="text-left py-3 px-4 text-zinc-300 font-semibold w-44">Target variant</th>
+											<th className="text-left py-3 px-4 text-zinc-300 font-semibold w-40">Status</th>
+										</tr>
+									</thead>
+									<tbody>
+										{visibleConvertEntries.map(({ image, index }) => {
+											const state = convertFileState.get(image.fileName);
+											const targetExists = state?.targetExists ?? false;
+											return (
+												<tr key={index} className="border-b border-zinc-800 hover:bg-zinc-900 transition">
+													<td className="py-3 px-4">
+														<input
+															type="checkbox"
+															checked={selectedConversionFiles.has(image.fileName)}
+															onChange={(event) => {
+																const checked = event.target.checked;
+																setSelectedConversionFiles((prev) => {
+																	const next = new Set(prev);
+																	if(checked) {
+																		next.add(image.fileName);
+																	} else {
+																		next.delete(image.fileName);
+																	}
+																	return next;
+																});
+															}}
+															disabled={!canRunConvert}
+															className="w-4 h-4 rounded cursor-pointer"
+														/>
+													</td>
+													<td className="py-3 px-4">
+														<div
+															className="w-20 h-20 bg-zinc-800 rounded overflow-hidden flex-shrink-0"
+															onContextMenu={(event) => imagePreview.openContextMenu(index, event)}
+														>
+															<img
+																src={image.thumbnailPath}
+																alt={image.fileName}
+																width={CONFIG.THUMBNAIL_WIDTH}
+																height={CONFIG.THUMBNAIL_WIDTH}
+																className="w-full h-full object-cover"
+															/>
+														</div>
+													</td>
+													<td className="py-3 px-4 text-zinc-300 text-sm break-all">{image.fileName}</td>
+													<td className="py-3 px-4">
+														{targetExists ? (
+															<span className="px-2 py-1 text-xs rounded border border-yellow-700 bg-yellow-950/30 text-yellow-200">Exists</span>
+														) : (
+															<span className="px-2 py-1 text-xs rounded border border-zinc-700 bg-zinc-900/60 text-zinc-400">Missing</span>
+														)}
+														{state?.targetFileName && (
+															<div className="text-xs text-zinc-500 mt-1 break-all">{state.targetFileName}</div>
+														)}
+													</td>
+													<td className="py-3 px-4">
+														<div className="flex flex-col gap-2">
+															{convertStatusBadge(state?.status ?? 'idle')}
+															{state?.message && (
+																<span className="text-xs text-zinc-500 break-all">{state.message}</span>
+															)}
+														</div>
+													</td>
+												</tr>
+											);
+										})}
+										{visibleConvertEntries.length === 0 && (
+											<tr>
+												<td className="py-6 px-4 text-zinc-500 text-sm" colSpan={5}>
+                          No matching source files for this conversion and current filters.
+												</td>
+											</tr>
+										)}
+									</tbody>
+								</table>
+							</div>
+							<div className="flex justify-end">
+								<button
+									className={`px-4 py-2 rounded font-medium transition cursor-pointer ${
+										canRunConvert ? 'bg-zinc-700 hover:bg-zinc-600 text-zinc-100' : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
+									}`}
+									onClick={handleConvertSelected}
+									disabled={!canRunConvert}
+								>
+                  Convert selected
+								</button>
+							</div>
+						</div>
+					)
 				)}
 			</main>
+
+			{isConverting && conversionProgress && (
+				<div className="fixed bottom-4 right-4 z-40 flex items-center gap-3 px-4 py-3 rounded-lg shadow-lg min-w-[220px] border border-zinc-700 bg-zinc-900/95">
+					<Icon name="sync" />
+					<div className="flex flex-col gap-1 min-w-[120px]">
+						<span className="text-zinc-300 font-mono text-sm">
+							{conversionProgress.current}/{conversionProgress.total}
+						</span>
+						<div className="h-1.5 bg-zinc-700 rounded-full overflow-hidden">
+							<div
+								className="h-full bg-blue-500 rounded-full transition-all duration-300"
+								style={{ width: `${conversionProgress.percentage}%` }}
+							/>
+						</div>
+					</div>
+					<div className="border-l border-zinc-700 pl-3">
+						<button
+							onClick={handleStopConversion}
+							className="px-2 py-1 text-sm font-medium text-blue-400 hover:text-white"
+						>
+							Stop
+						</button>
+					</div>
+				</div>
+			)}
 
 			<ImagePreviewContextLayer items={imageFiles} controller={imagePreview} />
 
@@ -1220,6 +2026,183 @@ export default function ListPage() {
 				onImport={handleImportRatings}
 				isLoading={statusModal.isOpen && statusModal.status === 'loading'}
 			/>
+
+			{isConvertSetupModalOpen && (
+				<div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+					<div className="bg-zinc-900 rounded-lg shadow-2xl max-w-[760px] w-full p-6 border border-zinc-700">
+						<div className="flex items-start gap-4 mb-6">
+							<div className="flex-shrink-0 w-12 h-12 rounded-full bg-blue-500/20 text-blue-200 flex items-center justify-center">
+								<Icon name="tune" />
+							</div>
+							<div className="flex-1">
+								<h3 className="text-zinc-100 font-semibold text-xl mb-2">Conversion setup</h3>
+								<p className="text-zinc-300 text-sm">
+									Choose the target format.
+								</p>
+							</div>
+						</div>
+
+						<div className="space-y-4 mb-6">
+							<div className="space-y-3">
+								<label className="block rounded border border-zinc-700 p-3 hover:border-zinc-500 cursor-pointer">
+									<div className="flex items-start gap-3">
+										<input
+											type="radio"
+											name="convert-target-type"
+											checked={pendingConvertTargetType === 'jpg-gainmap'}
+											onChange={() => setPendingConvertTargetType('jpg-gainmap')}
+											className="mt-1"
+										/>
+										<div>
+											<div className="text-zinc-100 text-sm font-medium">JPG gainmap</div>
+										</div>
+									</div>
+								</label>
+								<label className="block rounded border border-zinc-700 p-3 hover:border-zinc-500 cursor-pointer">
+									<div className="flex items-start gap-3">
+										<input
+											type="radio"
+											name="convert-target-type"
+											checked={pendingConvertTargetType === 'jxl'}
+											onChange={() => setPendingConvertTargetType('jxl')}
+											className="mt-1"
+										/>
+										<div>
+											<div className="text-zinc-100 text-sm font-medium">JXL</div>
+										</div>
+									</div>
+								</label>
+							</div>
+							
+							<div className="flex gap-4">
+
+							{pendingConvertTargetType === 'jpg-gainmap' ? (
+								<div className="w-sm">
+									<label className="block text-zinc-200 text-sm font-medium mb-2" htmlFor="jpg-quality">
+										JPG quality
+									</label>
+									<input
+										id="jpg-quality"
+										type="number"
+										min={1}
+										max={100}
+										step={1}
+										value={pendingJpgQualityInput}
+										onChange={(event) => setPendingJpgQualityInput(event.target.value)}
+										className="w-2xs rounded border border-zinc-700 bg-zinc-950 text-zinc-100 px-3 py-2"
+									/>
+									<div className="text-xs text-zinc-500 mt-2">
+										Range: 1–100. Default: 90.
+									</div>
+								</div>
+							) : (
+								<div className="w-sm">
+									<label className="block text-zinc-200 text-sm font-medium mb-2" htmlFor="jxl-distance">
+										JXL distance
+									</label>
+									<input
+										id="jxl-distance"
+										type="number"
+										min={0}
+										max={3}
+										step={0.1}
+										value={pendingJxlDistanceInput}
+										onChange={(event) => setPendingJxlDistanceInput(event.target.value)}
+										className="w-2xs rounded border border-zinc-700 bg-zinc-950 text-zinc-100 px-3 py-2"
+									/>
+									<div className="text-xs text-zinc-500 mt-2">
+										Range: 0–3. Lower means higher quality. Default: 0.5.
+									</div>
+								</div>
+							)}
+							
+								<div className="w-sm">
+									<label className="flex items-center gap-3 text-zinc-200 text-sm font-medium mb-2">
+										<input
+											type="checkbox"
+											checked={pendingConvertResizeEnabled}
+											onChange={(event) => setPendingConvertResizeEnabled(event.target.checked)}
+											className="w-4 h-4 rounded"
+										/>
+										Resize target (max edge)
+									</label>
+									{pendingConvertResizeEnabled && (
+									<input
+										id="convert-max-edge"
+										type="number"
+										min={1}
+										step={1}
+										value={pendingConvertMaxEdgeInput}
+										onChange={(event) => setPendingConvertMaxEdgeInput(event.target.value)}
+										placeholder="e.g. 2000"
+										className="w-2xs rounded border border-zinc-700 bg-zinc-950 text-zinc-100 px-3 py-2"
+									/>
+									)}
+								</div>
+							</div>
+							
+						</div>
+
+						<div className="flex justify-end gap-3">
+							<button
+								className="cursor-pointer px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 rounded-lg font-medium transition"
+								onClick={() => setIsConvertSetupModalOpen(false)}
+							>Cancel
+							</button>
+							<button
+								className="cursor-pointer px-4 py-2 bg-zinc-700 hover:bg-zinc-600 text-zinc-100 rounded-lg font-medium transition"
+								onClick={() => void applyConvertSetup()}
+							>Apply
+							</button>
+						</div>
+					</div>
+				</div>
+			)}
+
+			{overwriteTargetFileName && (
+				<div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+					<div className="bg-zinc-900 rounded-lg shadow-2xl max-w-[620px] w-full p-6 border border-zinc-700">
+						<div className="flex items-start gap-4 mb-6">
+							<div className="flex-shrink-0 w-12 h-12 rounded-full bg-yellow-500/20 text-yellow-200 flex items-center justify-center">
+								<Icon name="warning" />
+							</div>
+							<div className="flex-1">
+								<h3 className="text-zinc-100 font-semibold text-xl mb-2">Target file already exists</h3>
+								<p className="text-zinc-300 text-sm break-all">
+									A target file already exists: <b>{overwriteTargetFileName}</b>. Choose how to continue.
+								</p>
+							</div>
+						</div>
+
+						<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+							<button
+								className="cursor-pointer px-4 py-3 bg-zinc-700 hover:bg-zinc-600 text-zinc-100 rounded-lg font-medium transition text-left"
+								onClick={() => resolveOverwriteDecision('overwrite-one')}
+							>
+                Overwrite this file
+							</button>
+							<button
+								className="cursor-pointer px-4 py-3 bg-zinc-700 hover:bg-zinc-600 text-zinc-100 rounded-lg font-medium transition text-left"
+								onClick={() => resolveOverwriteDecision('overwrite-all')}
+							>
+                Overwrite all
+							</button>
+							<button
+								className="cursor-pointer px-4 py-3 bg-zinc-700 hover:bg-zinc-600 text-zinc-100 rounded-lg font-medium transition text-left"
+								onClick={() => resolveOverwriteDecision('skip-one')}
+							>
+                Skip this file
+							</button>
+							<button
+								className="cursor-pointer px-4 py-3 bg-red-700 hover:bg-red-600 text-white rounded-lg font-medium transition text-left"
+								onClick={() => resolveOverwriteDecision('abort-all')}
+							>
+                Abort all conversions
+							</button>
+						</div>
+					</div>
+				</div>
+			)}
 
 			<StatusModal
 				isOpen={statusModal.isOpen}

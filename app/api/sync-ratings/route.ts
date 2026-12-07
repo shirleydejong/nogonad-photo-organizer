@@ -3,6 +3,7 @@ import path from 'path';
 import fs from 'fs/promises';
 import { upsertRating, resetOverRuleFlag } from '@/controllers/database';
 import { updateRatings, RatingUpdateJob } from '@/controllers/exiftool';
+import { invalidateBatchExifCache } from '@/controllers/exif-batch-cache';
 import config from '@/config';
 
 /**
@@ -157,6 +158,7 @@ export async function POST(request: NextRequest) {
 
 	// Reset overrule flags after all ratings have been applied
 		resetOverRuleFlag(folderPath);
+		invalidateBatchExifCache(folderPath);
 
 		return NextResponse.json({
 			success: true,

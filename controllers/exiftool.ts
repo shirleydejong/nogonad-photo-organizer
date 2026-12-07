@@ -326,6 +326,27 @@ async function executeExiftool(args: string[]): Promise<void> {
 }
 
 /**
+ * Copy metadata from a source file to a target file.
+ *
+ * This preserves source EXIF/IPTC/XMP metadata on generated derivatives.
+ *
+ * @async
+ * @param {string} sourcePath - Source file path containing metadata
+ * @param {string} targetPath - Target file path to receive metadata
+ * @returns {Promise<void>}
+ */
+export async function copyMetadataFromSourceToTarget(sourcePath: string, targetPath: string): Promise<void> {
+	await executeExiftool([
+		'-overwrite_original_in_place',
+		'-TagsFromFile',
+		sourcePath,
+		'-all:all',
+		'-unsafe',
+		targetPath,
+	]);
+}
+
+/**
  * Check if a file exists
  * 
  * @async
@@ -416,7 +437,7 @@ async function batchUpdateJpgRatings(jobs: RatingUpdateJob[]): Promise<RatingUpd
 	});
 
 // Execute one exiftool command per rating value
-	for (const [rating, filePaths] of jobsByRating) {
+	for(const [rating, filePaths] of jobsByRating) {
 		const ratingPercent = ratingToPercent(rating);
 		const baseArgs = [
 			'-overwrite_original_in_place',
@@ -426,7 +447,7 @@ async function batchUpdateJpgRatings(jobs: RatingUpdateJob[]): Promise<RatingUpd
 			'-MicrosoftPhoto:RatingPercent=',
 		];
 
-		for (const pathChunk of chunkArray(filePaths, MAX_FILES_PER_BATCH)) {
+		for(const pathChunk of chunkArray(filePaths, MAX_FILES_PER_BATCH)) {
 			try {
 				await executeExiftool([...baseArgs, ...pathChunk]);
 				pathChunk.forEach((filePath) => {
@@ -458,7 +479,7 @@ async function batchUpdateJpgRatings(jobs: RatingUpdateJob[]): Promise<RatingUpd
  */
 function chunkArray<T>(items: T[], chunkSize: number): T[][] {
 	const chunks: T[][] = [];
-	for (let i = 0; i < items.length; i += chunkSize) {
+	for(let i = 0; i < items.length; i += chunkSize) {
 		chunks.push(items.slice(i, i + chunkSize));
 	}
 	return chunks;

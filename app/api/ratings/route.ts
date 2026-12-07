@@ -4,6 +4,25 @@ import { access } from 'fs/promises';
 
 import { ensureRatingsExist, getAllRatings, upsertRating } from '@/controllers/database';
 
+function isBetterSqliteBindingError(error: unknown): boolean {
+	if(!(error instanceof Error)) {
+		return false;
+	}
+
+	return error.message.includes('Could not locate the bindings file')
+		&& error.message.includes('better_sqlite3.node');
+}
+
+function createDatabaseUnavailableResponse() {
+	return NextResponse.json(
+		{
+			error: 'Database engine is unavailable. Please reinstall dependencies (including better-sqlite3) and restart the app.',
+			code: 'DATABASE_ENGINE_UNAVAILABLE',
+		},
+		{ status: 503 }
+	);
+}
+
 function normalizeText(value: unknown): string {
 	return typeof value === 'string' ? value.trim() : '';
 }
@@ -68,6 +87,11 @@ export async function GET(request: NextRequest) {
 
 		return NextResponse.json({ success: true, ratings });
 	} catch (error) {
+		if(isBetterSqliteBindingError(error)) {
+			console.warn('Rating GET unavailable: better-sqlite3 native binding missing.');
+			return createDatabaseUnavailableResponse();
+		}
+
 		console.error('Rating GET API error:', error);
 		return NextResponse.json(
 			{ error: error instanceof Error ? error.message : 'Unknown error' },
@@ -140,6 +164,11 @@ export async function POST(request: NextRequest) {
 		return NextResponse.json({ success: true, ...result });
 		
 	} catch (error) {
+		if(isBetterSqliteBindingError(error)) {
+			console.warn('Rating API unavailable: better-sqlite3 native binding missing.');
+			return createDatabaseUnavailableResponse();
+		}
+
 		console.error('Rating API error:', error);
 		return NextResponse.json(
 			{ error: error instanceof Error ? error.message : 'Unknown error' },

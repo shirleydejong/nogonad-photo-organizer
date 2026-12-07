@@ -12,7 +12,6 @@ export default function SelectFolder() {
 	const [error, setError] = useState<string | null>(null);
 	const [folderName, setFolderName] = useState<string | null>(null);
 	const [isProcessing, setIsProcessing] = useState<boolean>(false);
-	const [isProcessingExif, setIsProcessingExif] = useState<boolean>(false);
 	const [progress, setProgress] = useState<number>(0);
 	const [inputPath, setInputPath] = useState<string>('');
 	const [pathHistory, setPathHistory] = useState<string[]>([]);
@@ -162,7 +161,6 @@ export default function SelectFolder() {
 		setPathHistory((prev) => {
 			const next = prev.filter((p) => p !== pathToRemove);
 			localStorage.setItem('pathHistory', JSON.stringify(next));
-			localStorage.removeItem(`batchExifData_${pathToRemove}`);
 			try {
 				const activeIndicesRaw = localStorage.getItem('activeIndices');
 				if(activeIndicesRaw) {
@@ -218,7 +216,6 @@ export default function SelectFolder() {
 		}
 
 		setIsProcessing(true);
-		setIsProcessingExif(false);
 		setProgress(0);
 	
 	// Validate Windows path format
@@ -267,25 +264,6 @@ export default function SelectFolder() {
 					socket.off('thumbnail-progress', handleProgress);
 					socket.off('thumbnail-complete', handleComplete);
 					socket.off('thumbnail-error', handleError);
-
-				// Fetch batch EXIF data for all files in the folder
-					setIsProcessingExif(true);
-					try {
-						const exifResponse = await fetch(
-							`/api/exif/batch/default?folderPath=${encodeURIComponent(normalizedPath)}`
-						);
-
-						if(exifResponse.ok) {
-							const exifData = await exifResponse.json();
-							if(exifData.success && exifData.exifData) {
-							// Store batch EXIF data in localStorage
-								localStorage.setItem(`batchExifData_${normalizedPath}`, JSON.stringify(exifData.exifData));
-							}
-						}
-					} catch (exifErr) {
-						// Continue anyway, EXIF data is optional
-						console.error('Failed to fetch batch EXIF data:', exifErr);
-					}
 
 				// Save to localStorage as activeFolder and navigate to the selected view
 					setTimeout(() => {
@@ -341,7 +319,7 @@ export default function SelectFolder() {
 				{isProcessing ? (
 				// Splash screen with progress bar
 					<div className="flex flex-col items-center gap-6 p-8">
-						<div className="text-zinc-200 text-2xl font-semibold">{isProcessingExif ? 'Processing EXIF data…' : 'Generating thumbnails…'}</div>
+						<div className="text-zinc-200 text-2xl font-semibold">Generating thumbnails…</div>
 						<div className="w-96 bg-zinc-800 rounded-full h-4 overflow-hidden">
 							<div
 								className="bg-zinc-400 h-full transition-all duration-300 ease-out"
@@ -349,7 +327,7 @@ export default function SelectFolder() {
 							/>
 						</div>
 						<div className="text-zinc-400 text-sm">
-							{ isProcessingExif ? 'Waiting for EXIF data…' : `${progress}% complete` }
+							{`${progress}% complete`}
 						</div>
 						{folderName && (
 							<div className="text-zinc-500 text-sm">Folder: <b>{folderName}</b></div>
@@ -418,7 +396,7 @@ export default function SelectFolder() {
 										setHighlightedIndex(-1);
 									}, 200);
 								}}
-								placeholder={"E.g: C:\\Users\\xxx\\Pictures or \\\\server\\share\\photos"}
+								placeholder={'E.g: C:\\Users\\xxx\\Pictures or \\\\server\\share\\photos'}
 								className="w-full px-4 py-3 bg-zinc-800 text-zinc-200 border border-zinc-700 rounded focus:outline-none focus:border-zinc-500 text-sm"
 							/>
 			
